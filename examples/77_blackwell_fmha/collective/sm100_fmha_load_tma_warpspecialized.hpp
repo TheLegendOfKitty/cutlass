@@ -236,9 +236,15 @@ struct Sm100FmhaLoadTmaWarpspecialized {
 
     uint32_t lane_predicate = cute::elect_one_sync();
 
+    // Number of Q sub-tiles (softmax stages) per CTA in the M direction.
+    // == ThreadShape M: 2 for the standard two-warpgroup kernel, 1 when a single
+    // softmax warpgroup is used (e.g. hd=256). Only load as many Q tiles as the
+    // mma will consume.
+    constexpr int kQTilesPerCta = size<0>(TileShape{}) / size<0>(TileShapeQK{});
+
     // Q1
-    int q0_index = 2 * get<0>(blk_coord_q);
-    int q1_index = 2 * get<0>(blk_coord_q) + 1;
+    int q0_index = kQTilesPerCta * get<0>(blk_coord_q);
+    int q1_index = q0_index + 1;
     pipeline_q.producer_acquire(pipeline_q_producer_state);
     if (lane_predicate) {
       auto tma_barrier = pipeline_q.producer_get_barrier(pipeline_q_producer_state);
@@ -255,13 +261,15 @@ struct Sm100FmhaLoadTmaWarpspecialized {
     }
     ++pipeline_kv_producer_state;
 
-    // Q2
-    pipeline_q.producer_acquire(pipeline_q_producer_state);
-    if (lane_predicate) {
-      auto tma_barrier = pipeline_q.producer_get_barrier(pipeline_q_producer_state);
-      copy(params.tma_load_q.with(*tma_barrier, 0), tQgQ(_, q1_index), tQsQ(_, pipeline_q_producer_state.index()));
+    // Q2 (only when more than one Q sub-tile per CTA)
+    if constexpr (kQTilesPerCta > 1) {
+      pipeline_q.producer_acquire(pipeline_q_producer_state);
+      if (lane_predicate) {
+        auto tma_barrier = pipeline_q.producer_get_barrier(pipeline_q_producer_state);
+        copy(params.tma_load_q.with(*tma_barrier, 0), tQgQ(_, q1_index), tQsQ(_, pipeline_q_producer_state.index()));
+      }
+      ++pipeline_q_producer_state;
     }
-    ++pipeline_q_producer_state;
 
     // V1
     pipeline_kv.producer_acquire(pipeline_kv_producer_state);

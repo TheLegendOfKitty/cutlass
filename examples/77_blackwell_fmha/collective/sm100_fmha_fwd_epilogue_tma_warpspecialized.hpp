@@ -43,7 +43,8 @@ template<
   class TileShape,  // Q, D, _
   class StrideO,    // Q, D, B
   class StrideLSE_,   // Q, B
-  class OrderLoadEpilogue = cute::false_type
+  class OrderLoadEpilogue = cute::false_type,
+  bool IsMultiStage = true   // false => single Q sub-tile / one O store per CTA
 >
 struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     
@@ -161,8 +162,9 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
 
     using X = Underscore;
 
-    int o0_index = 2 * get<0>(blk_coord);
-    int o1_index = 2 * get<0>(blk_coord) + 1;
+    constexpr int kQTilesPerCta = IsMultiStage ? 2 : 1;
+    int o0_index = kQTilesPerCta * get<0>(blk_coord);
+    int o1_index = kQTilesPerCta * get<0>(blk_coord) + 1;
 
     Tensor mO_qdl_p = params.tma_store_o.get_tma_tensor(get_problem_shape_O(problem_shape));
     // offset mode 0 by (max_length - real_length)
@@ -193,6 +195,7 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
 
     auto pipeline_release_state = pipeline_consumer_state;
 
+    if constexpr (IsMultiStage) {
     // O1 O2
     // one pipeline: O
     // wait from corr, issue tma store on smem
@@ -220,14 +223,33 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     tma_store_wait<0>();
 
     if constexpr (cute::is_same_v<OrderLoadEpilogue, cute::true_type>) {
-      cutlass::arch::NamedBarrier::arrive((NumWarpsLoad + NumWarpsEpilogue) * NumThreadsPerWarp, 
+      cutlass::arch::NamedBarrier::arrive((NumWarpsLoad + NumWarpsEpilogue) * NumThreadsPerWarp,
                                           cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
     }
 
     pipeline.consumer_release(pipeline_release_state);
     ++pipeline_release_state;
+    } else {
+      // single Q sub-tile per CTA: one O store stage
+      pipeline.consumer_wait(pipeline_consumer_state);
+      ++pipeline_consumer_state;
 
-  } 
+      if (lane_predicate) {
+        copy(params.tma_store_o, tOsO(_,_,_,_0{}), tOgO(_,_,_,o0_index));
+      }
+      tma_store_arrive();
+      tma_store_wait<0>();
+
+      if constexpr (cute::is_same_v<OrderLoadEpilogue, cute::true_type>) {
+        cutlass::arch::NamedBarrier::arrive((NumWarpsLoad + NumWarpsEpilogue) * NumThreadsPerWarp,
+                                            cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+      }
+
+      pipeline.consumer_release(pipeline_release_state);
+      ++pipeline_release_state;
+    }
+
+  }
 
 };
 

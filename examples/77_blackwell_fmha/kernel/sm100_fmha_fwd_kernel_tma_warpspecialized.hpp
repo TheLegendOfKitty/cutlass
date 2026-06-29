@@ -252,7 +252,8 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
   CUTLASS_DEVICE void operator()(const Params &params, char* smem) {
 #if (! defined(CUTLASS_ARCH_MMA_SM100A_ENABLED) && ! defined(CUTLASS_ARCH_MMA_SM100F_ENABLED) && \
-    ! defined(CUTLASS_ARCH_MMA_SM103A_ENABLED) && ! defined(CUTLASS_ARCH_MMA_SM103F_ENABLED))
+    ! defined(CUTLASS_ARCH_MMA_SM103A_ENABLED) && ! defined(CUTLASS_ARCH_MMA_SM103F_ENABLED) && \
+    ! defined(CUTLASS_ARCH_MMA_SM110A_ENABLED) && ! defined(CUTLASS_ARCH_MMA_SM110F_ENABLED))
     CUTE_INVALID_CONTROL_PATH("ERROR : Arch conditional MMA instruction used without targeting appropriate compute capability. Aborting.\n");
 #else
 
@@ -261,6 +262,12 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
     int warp_idx = cutlass::canonical_warp_idx_sync();
     auto role = warp_idx_to_WarpRole(warp_idx);
     uint32_t lane_predicate = cute::elect_one_sync();
+
+    // Single softmax warpgroup head-dim split: the Softmax1 warpgroup is repurposed
+    // as a second correction warpgroup (stream 1, output half O1).
+    constexpr bool kHeadSplit = !CollectiveMainloop::kIsMultiStage;
+    bool is_corr1 = kHeadSplit && (role == WarpRole::Softmax1);
+    bool is_correction = (role == WarpRole::Correction) || is_corr1;
 
     if (role == WarpRole::Load && lane_predicate) {
       CollectiveMainloop::prefetch_tma_descriptors(params.mainloop);
@@ -327,7 +334,9 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
     if (role == WarpRole::MMA) {
       pipeline_mma_s1_params.role = CollectiveMainloop::PipelineS::ThreadCategory::Producer;
     }
-    if (role == WarpRole::Softmax1) {
+    // multistage: Softmax1 consumes S1. head-split depth-2: the single softmax
+    // warpgroup (Softmax0) consumes S1 too (alternating S0/S1 across KV tiles).
+    if (role == WarpRole::Softmax1 || (kHeadSplit && role == WarpRole::Softmax0)) {
       pipeline_mma_s1_params.role = CollectiveMainloop::PipelineS::ThreadCategory::Consumer;
     }
     pipeline_mma_s1_params.consumer_arv_count = NumWarpsSoftmax * cutlass::NumThreadsPerWarp;
@@ -340,51 +349,60 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
     if (role == WarpRole::Softmax0) {
       pipeline_s0_corr_params.role = CollectiveMainloop::PipelineC::ThreadCategory::Producer;
     }
-    if (role == WarpRole::Correction) {
+    // In head-split mode both correction warpgroups (Correction + repurposed
+    // Softmax1) consume the shared online-softmax stats.
+    if (is_correction) {
       pipeline_s0_corr_params.role = CollectiveMainloop::PipelineC::ThreadCategory::Consumer;
     }
     pipeline_s0_corr_params.producer_arv_count = NumWarpsSoftmax * cutlass::NumThreadsPerWarp;
-    pipeline_s0_corr_params.consumer_arv_count = NumWarpsCorrection * cutlass::NumThreadsPerWarp;
+    pipeline_s0_corr_params.consumer_arv_count = (kHeadSplit ? 2 : 1) * NumWarpsCorrection * cutlass::NumThreadsPerWarp;
     typename CollectiveMainloop::PipelineC pipeline_s0_corr(
       shared_storage.pipelines.s0_corr,
       pipeline_s0_corr_params,
       /*barrier init*/ cute::true_type{});
 
     typename CollectiveMainloop::PipelineC::Params pipeline_s1_corr_params;
-    if (role == WarpRole::Softmax1) {
+    // multistage: Softmax1 produces s1 stats, Correction consumes. head-split
+    // depth-2: the single softmax warpgroup (Softmax0) produces s1 stats on odd
+    // tiles, and BOTH correction warpgroups consume them.
+    if (role == WarpRole::Softmax1 || (kHeadSplit && role == WarpRole::Softmax0)) {
       pipeline_s1_corr_params.role = CollectiveMainloop::PipelineC::ThreadCategory::Producer;
     }
-    if (role == WarpRole::Correction) {
+    if ((kHeadSplit && is_correction) || (!kHeadSplit && role == WarpRole::Correction)) {
       pipeline_s1_corr_params.role = CollectiveMainloop::PipelineC::ThreadCategory::Consumer;
     }
     pipeline_s1_corr_params.producer_arv_count = NumWarpsSoftmax * cutlass::NumThreadsPerWarp;
-    pipeline_s1_corr_params.consumer_arv_count = NumWarpsCorrection * cutlass::NumThreadsPerWarp;
+    pipeline_s1_corr_params.consumer_arv_count = (kHeadSplit ? 2 : 1) * NumWarpsCorrection * cutlass::NumThreadsPerWarp;
     typename CollectiveMainloop::PipelineC pipeline_s1_corr(
       shared_storage.pipelines.s1_corr,
       pipeline_s1_corr_params,
       /*barrier init*/ cute::true_type{});
 
+    // mma->corr O signal. In head-split mode the single 256-col PV accumulator is
+    // consumed by BOTH correction warpgroups (each rescales one 128-col head-half),
+    // so the MMA waits for both before overwriting O on the next KV tile.
     typename CollectiveMainloop::PipelineO::Params pipeline_mma_corr_params;
     if (role == WarpRole::MMA) {
       pipeline_mma_corr_params.role = CollectiveMainloop::PipelineO::ThreadCategory::Producer;
     }
-    if (role == WarpRole::Correction) {
+    if (is_correction) {
       pipeline_mma_corr_params.role = CollectiveMainloop::PipelineO::ThreadCategory::Consumer;
     }
-    pipeline_mma_corr_params.consumer_arv_count = NumWarpsCorrection * cutlass::NumThreadsPerWarp;
+    pipeline_mma_corr_params.consumer_arv_count = (kHeadSplit ? 2 : 1) * NumWarpsCorrection * cutlass::NumThreadsPerWarp;
     typename CollectiveMainloop::PipelineO pipeline_mma_corr(
       shared_storage.pipelines.mma_corr,
       pipeline_mma_corr_params,
       ClusterShape{}, /*barrier init*/ cute::true_type{}, /*mask calc*/cute::false_type{});
 
     typename CollectiveMainloop::PipelineE::Params pipeline_corr_epi_params;
-    if (role == WarpRole::Correction) {
+    // Both correction warpgroups produce O halves into smem for the single store.
+    if (is_correction) {
       pipeline_corr_epi_params.role = CollectiveMainloop::PipelineE::ThreadCategory::Producer;
     }
     if (role == WarpRole::Epilogue) {
       pipeline_corr_epi_params.role = CollectiveMainloop::PipelineE::ThreadCategory::Consumer;
     }
-    pipeline_corr_epi_params.producer_arv_count = NumWarpsCorrection * cutlass::NumThreadsPerWarp;
+    pipeline_corr_epi_params.producer_arv_count = (kHeadSplit ? 2 : 1) * NumWarpsCorrection * cutlass::NumThreadsPerWarp;
     pipeline_corr_epi_params.consumer_arv_count = NumWarpsEpilogue * cutlass::NumThreadsPerWarp;
     typename CollectiveMainloop::PipelineE pipeline_corr_epi(
       shared_storage.pipelines.corr_epi,
@@ -434,11 +452,17 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
     CollectiveMainloop mainloop;
     CollectiveEpilogue epilogue{params.epilogue};
 
-    if (role == WarpRole::Softmax0 || role == WarpRole::Softmax1) {
+    if ((role == WarpRole::Softmax0) || (role == WarpRole::Softmax1 && !is_corr1)) {
       warpgroup_reg_set<NumRegsSoftmax>();
 
+      // In single-warpgroup head-split mode the Softmax1 warpgroup is repurposed
+      // as correction stream 1 (handled in the correction branch below). Only
+      // Softmax0 (and Softmax1 in multi-stage) run softmax here.
+      bool is_active_softmax = (role == WarpRole::Softmax0) ||
+          (role == WarpRole::Softmax1 && CollectiveMainloop::kIsMultiStage);
+
       CUTLASS_PRAGMA_NO_UNROLL
-      for (; tile_scheduler.is_valid(); ++tile_scheduler) {
+      for (; is_active_softmax && tile_scheduler.is_valid(); ++tile_scheduler) {
         auto blk_coord = tile_scheduler.get_block_coord();
 
         auto logical_problem_shape = apply_batch(params,
@@ -454,22 +478,39 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
         bool is_softmax_0 = role == WarpRole::Softmax0;
 
-        mainloop.softmax(
-           is_softmax_0 ? 0 : 1, blk_coord,
-           params.mainloop, logical_problem_shape,
-           is_softmax_0 ? pipeline_mma_s0 : pipeline_mma_s1,
-           is_softmax_0 ? pipeline_mma_s0_consumer_state : pipeline_mma_s1_consumer_state,
-           is_softmax_0 ? pipeline_s0_corr : pipeline_s1_corr,
-           is_softmax_0 ? pipeline_s0_corr_producer_state : pipeline_s1_corr_producer_state,
-           order_s01
-         );
+        if constexpr (kHeadSplit) {
+          // single softmax warpgroup, depth-2 S double-buffer: alternate S0/S1
+          mainloop.softmax_pipelined(
+             blk_coord, params.mainloop, logical_problem_shape,
+             pipeline_mma_s0, pipeline_mma_s0_consumer_state,
+             pipeline_mma_s1, pipeline_mma_s1_consumer_state,
+             pipeline_s0_corr, pipeline_s0_corr_producer_state,
+             pipeline_s1_corr, pipeline_s1_corr_producer_state,
+             order_s01
+           );
+        } else {
+          mainloop.softmax(
+             is_softmax_0 ? 0 : 1, blk_coord,
+             params.mainloop, logical_problem_shape,
+             is_softmax_0 ? pipeline_mma_s0 : pipeline_mma_s1,
+             is_softmax_0 ? pipeline_mma_s0_consumer_state : pipeline_mma_s1_consumer_state,
+             is_softmax_0 ? pipeline_s0_corr : pipeline_s1_corr,
+             is_softmax_0 ? pipeline_s0_corr_producer_state : pipeline_s1_corr_producer_state,
+             order_s01
+           );
+        }
 
        }
     }
-    else if (role == WarpRole::Correction) {
+    else if (is_correction) {
       cutlass::arch::warpgroup_reg_dealloc<NumRegsCorrection>();
 
       bool has_valid = false;
+
+      // stream 0 = Correction warps (head cols 0:128 @ TMEM O0), stream 1 =
+      // repurposed Softmax1 (head cols 128:256 @ TMEM O1). Both consume the single
+      // mma->corr O signal (the 256-col PV accumulator).
+      int corr_stream = (role == WarpRole::Correction) ? 0 : 1;
 
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {
@@ -484,29 +525,56 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
         has_valid = true;
 
-        if (get<1>(logical_problem_shape) == 0) {
-          mainloop.correction_empty(
+        if constexpr (kHeadSplit) {
+          if (get<1>(logical_problem_shape) == 0) {
+            mainloop.correction_empty_hd_split(
+              corr_stream, blk_coord,
+              params.mainloop, logical_problem_shape,
+              params.problem_shape,
+              epilogue_storage,
+              pipeline_corr_epi, pipeline_corr_epi_producer_state,
+              epilogue
+            );
+            continue;
+          }
+
+          mainloop.correction_hd_split(
+            corr_stream, blk_coord,
+            params.mainloop, logical_problem_shape,
+            params.problem_shape,
+            epilogue_storage,
+            pipeline_s0_corr, pipeline_s0_corr_consumer_state,
+            pipeline_s1_corr, pipeline_s1_corr_consumer_state,
+            pipeline_mma_corr, pipeline_mma_corr_consumer_state,
+            pipeline_corr_epi, pipeline_corr_epi_producer_state,
+            epilogue
+          );
+        }
+        else {
+          if (get<1>(logical_problem_shape) == 0) {
+            mainloop.correction_empty(
+              blk_coord,
+              params.mainloop, logical_problem_shape,
+              params.problem_shape,
+              epilogue_storage,
+              pipeline_corr_epi, pipeline_corr_epi_producer_state,
+              epilogue
+            );
+            continue;
+          }
+
+          mainloop.correction(
             blk_coord,
             params.mainloop, logical_problem_shape,
             params.problem_shape,
             epilogue_storage,
+            pipeline_s0_corr, pipeline_s0_corr_consumer_state,
+            pipeline_s1_corr, pipeline_s1_corr_consumer_state,
+            pipeline_mma_corr, pipeline_mma_corr_consumer_state,
             pipeline_corr_epi, pipeline_corr_epi_producer_state,
             epilogue
           );
-          continue;
         }
-
-        mainloop.correction(
-          blk_coord,
-          params.mainloop, logical_problem_shape,
-          params.problem_shape,
-          epilogue_storage,
-          pipeline_s0_corr, pipeline_s0_corr_consumer_state,
-          pipeline_s1_corr, pipeline_s1_corr_consumer_state,
-          pipeline_mma_corr, pipeline_mma_corr_consumer_state,
-          pipeline_corr_epi, pipeline_corr_epi_producer_state,
-          epilogue
-        );
 
       }
 

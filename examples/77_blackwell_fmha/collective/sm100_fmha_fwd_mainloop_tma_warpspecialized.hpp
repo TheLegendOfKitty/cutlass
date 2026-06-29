@@ -73,8 +73,20 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
   using StrideV = StrideV_;
   using Mask = Mask_;
 
-  static constexpr int StageCountQ = 2;
-  static constexpr int StageCountKV = sizeof(Element_) == 1 ? 4 : 3;
+  // For large head_dim (>=256) the Q/K/V smem doubles; with a 128-wide KV tile we
+  // must drop the staging depth to fit the 227KB optin smem budget.
+  static constexpr bool kIsLargeHeadDim = (get<2>(TileShape_{}) >= 256);
+  static constexpr int StageCountQ = kIsLargeHeadDim ? 1 : 2;
+  // KV staging depth: for large head_dim the KV smem dominates. With a 64-wide KV
+  // tile (half the bytes) we can afford 4 stages = deeper TMA prefetch to hide the
+  // K/V load latency that dominates the (latency-bound) stall profile.
+  static constexpr bool kIsNarrowKV = (get<1>(TileShape_{}) <= 64);
+  // SKV=4 for narrow-KV large-head: deepest TMA prefetch that fits smem. NOTE: 2
+  // CTAs/SM is impossible at hd=256 (Q 64KB + K/V min 64KB = 131KB, x2 > 227KB max;
+  // SKV=1 does NOT shrink smem because K and V can't share a 1-stage union), so
+  // occupancy stays 1 CTA/SM and the single-warpgroup softmax TMEM latency can't be
+  // hidden. Keep max prefetch depth; do not lower (SKV=1 measured ~2x slower).
+  static constexpr int StageCountKV = kIsLargeHeadDim ? (kIsNarrowKV ? 4 : 2) : (sizeof(Element_) == 1 ? 4 : 3);
 
   using StagesQ = cutlass::gemm::collective::StageCount<StageCountQ>;
   using StagesKV = cutlass::gemm::collective::StageCount<StageCountKV>;
@@ -86,6 +98,11 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
   using TileShapeQK = decltype(shape_div(TileShape{}, ThreadShape{}));
 
   using TileShapePV = decltype(select<0,2,1>(TileShapeQK{}));
+
+  // When ThreadShape M == 1, only a single softmax warpgroup runs (stage 0).
+  // The second softmax warpgroup (stage 1: S1/O1/P1/pipeline_s1/s1_corr) must
+  // be disabled so the hd=256 O accumulator (256 TMEM cols) fits in 512 cols.
+  static constexpr bool kIsMultiStage = (cute::get<0>(ThreadShape{}) > 1);
 
   using CollectiveMmaQK = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm100, cutlass::arch::OpClassTensorOp,
@@ -104,9 +121,30 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
       TileShapePV, ClusterShape, cutlass::gemm::collective::StageCount<3> /* we change it later anyways*/,
       cutlass::gemm::KernelTmaWarpSpecialized1SmSm100>::CollectiveOp;
 
+  // ---- head-dim split (single softmax warpgroup) ----
+  // When a single softmax warpgroup runs (ThreadShape M == 1), the 256-col output
+  // accumulator is split into two 128-col head-halves (O0 = head cols 0:128 at
+  // TMEM col 256, O1 = head cols 128:256 at TMEM col 384). Each PV gemm is issued
+  // as an N=128 gemm and two correction warpgroups ping-pong with the MMA.
+  static constexpr bool kIsHeadSplit = !kIsMultiStage;
+  static constexpr int kHeadDimCols = get<2>(TileShape{});      // full O accumulator width
+  static constexpr int kHeadDimColsHalf = kHeadDimCols / 2;     // head-split half width
+  using TileShapePVHalf = decltype(replace<1>(TileShapePV{}, Int<get<1>(TileShapePV{}) / 2>{}));
+
+  using CollectiveMmaPVHalf = typename cutlass::gemm::collective::CollectiveBuilder<
+      cutlass::arch::Sm100, cutlass::arch::OpClassTensorOp,
+      Element, StrideK, Alignment,
+      Element, decltype(select<1,0,2>(StrideV{})), Alignment,
+      ElementPV,
+      TileShapePVHalf, ClusterShape, cutlass::gemm::collective::StageCount<3>,
+      cutlass::gemm::KernelTmaWarpSpecialized1SmSm100>::CollectiveOp;
+
   using SmemLayoutQ = decltype(unstageSmemLayout(typename CollectiveMmaQK::SmemLayoutA{}, Int<StageCountQ>{}));
   using SmemLayoutK = decltype(unstageSmemLayout(typename CollectiveMmaQK::SmemLayoutB{}, Int<StageCountKV>{}));
   using SmemLayoutV = decltype(unstageSmemLayout(typename CollectiveMmaPV::SmemLayoutB{}, Int<StageCountKV>{}));
+  // Per-head-half V smem layout (N=128), staged. Two of these are stored interleaved
+  // inside the full V buffer (one KV pipeline slot = V0-half | V1-half).
+  using SmemLayoutVHalf = decltype(unstageSmemLayout(typename CollectiveMmaPVHalf::SmemLayoutB{}, Int<StageCountKV>{}));
 
   // Reuse shared memory for V and O.
   static constexpr bool IsOrderLoadEpilogue = std::is_same_v<OrderLoadEpilogue, cute::true_type>;
@@ -162,7 +200,9 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
   using PipelineC = cutlass::PipelineAsync<1>;
 
   // from mma to correction
-  using PipelineO = cutlass::PipelineUmmaAsync<2>;
+  // Single-stage uses ONE O accumulator: depth 1 strictly serializes
+  // correction's O0 rescale between consecutive PV accumulations.
+  using PipelineO = cutlass::PipelineUmmaAsync<kIsMultiStage ? 2 : 1>;
 
   // from corr to epilogue
   using PipelineE = cutlass::PipelineAsync<2>;
@@ -314,6 +354,8 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     int k_index = 0;
     int v_index = 0;
     int q_index = 0;
+
+    if constexpr (kIsMultiStage) {
 
     // wait for Q1
     q_index = pipeline_q_consumer_state.index();
@@ -508,6 +550,95 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     // T0 S00 B1, T0 S10 B1, T0 S00 B2, T0 S01 B1, T0 S10 B2, T0 S11 B1, T0 S01 B2, T1 S00 B1, T0 S11 B2, ...
     // Q1 * K1  , Q2 * K1  , S11 * V1 , Q1 * K2  , S21 * V1  , Q2 * K2 , S12 * V2 , Q1 * K3  , S22 * K2 , ...
+
+    } else {
+      // ---- Single softmax warpgroup, depth-2 S double-buffer (FA4-style) --------
+      // S is double-buffered across S0/S1 so the MMA produces S(t+1) while softmax
+      // processes S(t): this hides the softmax TMEM-load latency (the dominant
+      // long_scoreboard stall) behind the next tile's QK. P alternates P0/P1; a
+      // single 256-col O0 accumulator is rescaled by the two head-split correction
+      // warpgroups. Per region the contract is the proven one: QK's producer_commit
+      // makes S ready; PV's producer_acquire waits the softmax release (P ready) and
+      // pairs with the next QK's commit to that region. KV releases stay in load
+      // FIFO order (per tile: release V(t) before K(t+1)).
+
+      const int n_tiles = mask_tile_count;
+      PipelineS* ps[2] = { &pipeline_s0, &pipeline_s1 };
+      typename PipelineS::PipelineState* pss[2] = { &pipeline_s0_producer_state, &pipeline_s1_producer_state };
+
+      // wait for Q
+      q_index = pipeline_q_consumer_state.index();
+      pipeline_q.consumer_wait(pipeline_q_consumer_state);
+      ++pipeline_q_consumer_state;
+      Tensor tSrQ0 = tSrQ(_,_,_,q_index);
+
+      // ---- prologue: own both S regions, QK(0) -> S0 ----
+      ps[0]->producer_acquire(*pss[0]);
+      ps[1]->producer_acquire(*pss[1]);
+
+      k_index = pipeline_kv_consumer_state.index();
+      pipeline_kv.consumer_wait(pipeline_kv_consumer_state);
+      ++pipeline_kv_consumer_state;
+      gemm_zero_acc(mma_qk, tSrQ0, tSrK(_,_,_,k_index), tStS0);
+      ps[0]->producer_commit(*pss[0]);
+      ++(*pss[0]);
+      pipeline_kv.consumer_release(pipeline_kv_release_state);   // release K0
+      ++pipeline_kv_release_state;
+
+      // wait for V0 (held until its PV)
+      v_index = pipeline_kv_consumer_state.index();
+      pipeline_kv.consumer_wait(pipeline_kv_consumer_state);
+      ++pipeline_kv_consumer_state;
+
+      for (int t = 0; t < n_tiles; ++t) {
+        const int cur = t & 1;
+        const int nxt = (t + 1) & 1;
+        const bool has_next = (t + 1 < n_tiles);
+        const int v_cur = v_index;
+
+        // lookahead: QK(t+1) -> S[nxt]  (overlaps softmax(t)); region nxt already owned
+        if (has_next) {
+          k_index = pipeline_kv_consumer_state.index();
+          pipeline_kv.consumer_wait(pipeline_kv_consumer_state);
+          ++pipeline_kv_consumer_state;
+          gemm_zero_acc(mma_qk, tSrQ0, tSrK(_,_,_,k_index), nxt ? tStS1 : tStS0);
+          ps[nxt]->producer_commit(*pss[nxt]);
+          ++(*pss[nxt]);
+          // NOTE: defer K(t+1) release to after V(t) release (FIFO order)
+        }
+
+        // PV(t): O0 += P[cur] @ V(t)
+        pipeline_corr.producer_acquire(pipeline_corr_producer_state);
+        ps[cur]->producer_acquire(*pss[cur]);   // waits softmax(t) release -> P[cur] ready
+        if (t == 0) {
+          gemm_zero_acc(mma_pv_ts, tOrP0, tOrV(_,_,_,v_cur), tOtO0);
+        } else {
+          gemm_reset_zero_acc(mma_pv_ts, cur ? tOrP1 : tOrP0, tOrV(_,_,_,v_cur), tOtO0);
+        }
+        pipeline_corr.producer_commit(pipeline_corr_producer_state);
+        ++pipeline_corr_producer_state;
+
+        // FIFO releases: V(t) then K(t+1)
+        pipeline_kv.consumer_release(pipeline_kv_release_state);   // release V(t)
+        ++pipeline_kv_release_state;
+        if (has_next) {
+          pipeline_kv.consumer_release(pipeline_kv_release_state); // release K(t+1)
+          ++pipeline_kv_release_state;
+          v_index = pipeline_kv_consumer_state.index();
+          pipeline_kv.consumer_wait(pipeline_kv_consumer_state);   // hold V(t+1)
+          ++pipeline_kv_consumer_state;
+        }
+      }
+
+      // release Q
+      pipeline_q.consumer_release(pipeline_q_release_state);
+      ++pipeline_q_release_state;
+
+      // final drain: one commit per region for the trailing PV acquires. The last
+      // tile's region pairs with softmax's final_call re-acquire.
+      ps[0]->producer_commit(*pss[0]); ++(*pss[0]);
+      ps[1]->producer_commit(*pss[1]); ++(*pss[1]);
+    }
   }
 
   template<bool need_apply_mask, class Stage, class BlkCoord, class CoordTensor, class ProblemShape>
@@ -619,7 +750,12 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     const int kReleasePipeCount = 10;  // must be multiple of 2
 
-    order_s.wait();
+    // The ordered-sequence barrier sequences the two softmax warpgroups.
+    // With a single softmax warpgroup (single-stage) there is no peer group,
+    // so participating would deadlock; skip it.
+    if constexpr (kIsMultiStage) {
+      order_s.wait();
+    }
 
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < size(tTMEM_LOADrS); i += 2) {
@@ -643,8 +779,10 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
       tTMEM_STORErS_x4_e[i / kConversionsPerStep] = convert(in_conv);
 
 
-      if (i == size(tTMEM_LOADrS) - kReleasePipeCount) {
-        order_s.arrive();
+      if constexpr (kIsMultiStage) {
+        if (i == size(tTMEM_LOADrS) - kReleasePipeCount) {
+          order_s.arrive();
+        }
       }
 
       // this prevents register spills in fp16
@@ -774,6 +912,70 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     ++pipeline_s_consumer_state;
   }
 
+  // Single softmax warpgroup, depth-2 S double-buffer: alternate S0/S1 (P0/P1,
+  // V0/V1, s0_corr/s1_corr) per KV tile so the MMA can run one QK ahead. row_max /
+  // row_sum are continuous across tiles (single Q tile); only the TMEM region the
+  // step reads/writes alternates by tile parity.
+  template<class BlkCoord, class ProblemShape>
+  CUTLASS_DEVICE auto
+  softmax_pipelined(
+      BlkCoord const& blk_coord,
+      Params const& params, ProblemShape const& problem_shape,
+      PipelineS& pipeline_s0, typename PipelineS::PipelineState& s0_state,
+      PipelineS& pipeline_s1, typename PipelineS::PipelineState& s1_state,
+      PipelineC& pipeline_c0, typename PipelineC::PipelineState& c0_state,
+      PipelineC& pipeline_c1, typename PipelineC::PipelineState& c1_state,
+      OrderBarrierSoftmax& order_s) {
+
+    int unmasked = Mask{}.get_unmasked_trip_count(blk_coord, TileShape{}, problem_shape);
+    int masked   = Mask{}.get_masked_trip_count(blk_coord, TileShape{}, problem_shape);
+
+    ElementQK row_max = -INFINITY;
+    ElementQK row_sum = 0;
+
+    Tensor cS_base = make_identity_tensor(select<0,1>(TileShapeQK{}));
+    auto logical_offset = make_coord(get<0>(blk_coord) * get<0>(TileShape{}), 0);
+    Tensor cS = domain_offset(logical_offset, cS_base);
+
+    PipelineS* ps[2] = { &pipeline_s0, &pipeline_s1 };
+    typename PipelineS::PipelineState* pss[2] = { &s0_state, &s1_state };
+    PipelineC* pc[2] = { &pipeline_c0, &pipeline_c1 };
+    typename PipelineC::PipelineState* pcs[2] = { &c0_state, &c1_state };
+
+    // pre-acquire both stats pipelines (first commit per region needs prior acquire)
+    pc[0]->producer_acquire(*pcs[0]);
+    pc[1]->producer_acquire(*pcs[1]);
+
+    int t = 0;
+    CUTLASS_PRAGMA_NO_UNROLL
+    for (; unmasked > 0; unmasked -= 1, ++t) {
+      int k = t & 1;
+      bool final_call = (unmasked == 1) && (masked == 0);
+      softmax_step<false>(row_max, row_sum, k, final_call,
+          blk_coord, cS, params, problem_shape,
+          *ps[k], *pss[k], *pc[k], *pcs[k], order_s);
+      cS.data() = cS.data() + E<1>{} * get<1>(TileShapeQK{});
+    }
+
+    CUTLASS_PRAGMA_NO_UNROLL
+    for (; masked > 0; masked -= 1, ++t) {
+      int k = t & 1;
+      bool final_call = (masked == 1);
+      softmax_step<true>(row_max, row_sum, k, final_call,
+          blk_coord, cS, params, problem_shape,
+          *ps[k], *pss[k], *pc[k], *pcs[k], order_s);
+      cS.data() = cS.data() + E<1>{} * get<1>(TileShapeQK{});
+    }
+
+    // post-loop handshake on the final_call region (last tile)
+    int last = (t - 1) & 1;
+    pc[last]->producer_commit(*pcs[last]);
+    ++(*pcs[last]);
+    pc[last]->producer_acquire(*pcs[last]);
+    ps[last]->consumer_release(*pss[last]);
+    ++(*pss[last]);
+  }
+
   template<class Stage, class TensorO>
   CUTLASS_DEVICE auto
   correction_epilogue(
@@ -865,6 +1067,92 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     cutlass::arch::fence_view_async_shared();
   }
 
+  // Head-split epilogue: write one 128-col head-half (stream 0 -> head cols 0:128
+  // from TMEM O0; stream 1 -> head cols 128:256 from TMEM O1) into the matching
+  // smem columns. Both halves fill smem_o before the single TMA store.
+  template<class TensorO>
+  CUTLASS_DEVICE auto
+  correction_epilogue_half(
+      float scale,
+      int stream,
+      TensorO const& sO_full) {   // sO_full = [Q, D]
+
+    using ElementOut = typename TensorO::value_type;
+
+    int thread_idx = threadIdx.x % (4 * cutlass::NumThreadsPerWarp);
+
+    const int kCorrectionTileSize = 32 / sizeof(ElementOut);
+
+    using TMEM_LOAD = std::conditional_t<kCorrectionTileSize == 32, SM100_TMEM_LOAD_32dp32b32x, SM100_TMEM_LOAD_32dp32b16x>;
+
+    constexpr int kHalfD = get<1>(TileShapePVHalf{});  // 128
+
+    typename CollectiveMmaPVHalf::TiledMma mma;
+    Tensor cO = make_identity_tensor(select<0,1>(TileShapePVHalf{}));   // (Q, kHalfD)
+    Tensor tOtO = partition_fragment_C(mma, select<0,1>(TileShapePVHalf{}));
+    Tensor tOcO = mma.get_slice(0).partition_C(cO);
+
+    // select this stream's 128-col half of the smem D dim
+    Tensor sOh = logical_divide(sO_full, make_tile(_, Int<kHalfD>{}));  // mode1 D -> (kHalfD, 2)
+    Tensor sO = sOh(_, make_coord(_, stream));                          // (Q, kHalfD)
+    Tensor tOsO = mma.get_slice(0).partition_C(sO);
+
+    Tensor tOtO_i = logical_divide(tOtO, make_layout(make_shape(_128{}, Int<kCorrectionTileSize>{})));
+    Tensor tOcO_i = logical_divide(tOcO, make_layout(make_shape(_128{}, Int<kCorrectionTileSize>{})));
+    Tensor tOsO_i = logical_divide(tOsO, make_layout(make_shape(_128{}, Int<kCorrectionTileSize>{})));
+
+    tOtO_i.data() = tOtO_i.data().get() + (stream == 0 ? uint32_t(TmemAllocation::O0) : uint32_t(TmemAllocation::O1));
+
+    auto tiled_tmem_load = make_tmem_copy(TMEM_LOAD{}, tOtO_i(make_coord(_, _), _0{}));
+    auto thr_tmem_load   = tiled_tmem_load.get_slice(thread_idx);
+
+    Tensor tTMEM_LOADtO = thr_tmem_load.partition_S(tOtO_i(make_coord(_, _), _));
+    Tensor tTMEM_LOADcO = thr_tmem_load.partition_D(tOcO_i(make_coord(_, _), _));
+    Tensor tTMEM_LOADsO = thr_tmem_load.partition_D(tOsO_i(make_coord(_, _), _));
+
+    float2 scale_f32x2 = make_float2(scale, scale);
+
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < kHalfD / kCorrectionTileSize; i++) {
+      Tensor tTMEM_LOADtO_i = tTMEM_LOADtO(_, _0{}, _0{}, i);
+      Tensor tTMEM_LOADsO_i = tTMEM_LOADsO(_, _0{}, _0{}, i);
+
+      Tensor tTMrO = make_tensor<ElementPV>(shape(tTMEM_LOADcO(_, _0{}, _0{}, i)));
+
+      copy(tiled_tmem_load, tTMEM_LOADtO_i, tTMrO);
+
+      CUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size(tTMrO); j += 2) {
+        float2 in = make_float2(tTMrO(j), tTMrO(j+1));
+        float2 out;
+        cute::mul(out, scale_f32x2, in);
+        tTMrO(j) = out.x;
+        tTMrO(j+1) = out.y;
+      }
+
+      constexpr int N = 4 / sizeof(ElementOut);
+      NumericArrayConverter<ElementOut, ElementPV, N> convert;
+
+      Tensor tSMrO = make_tensor_like<ElementOut>(tTMrO);
+
+      Tensor tCs = recast<decltype(convert)::source_type>(tTMrO);
+      Tensor tCd = recast<decltype(convert)::result_type>(tSMrO);
+
+      CUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size(tCs); j++) {
+        tCd(j) = convert.convert(tCs(j));
+      }
+
+      Tensor tSMsO_i = recast<uint32_t>(tTMEM_LOADsO_i);
+      Tensor tSMrO_i = recast<uint32_t>(tSMrO);
+
+      copy(AutoVectorizingCopyWithAssumedAlignment<128>{}, tSMrO_i, tSMsO_i);
+    }
+
+    cutlass::arch::fence_view_async_shared();
+  }
+
+  template<int Cols = kHeadDimCols>
   CUTLASS_DEVICE auto
   correction_rescale(
       float scale,
@@ -875,7 +1163,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     // As opposed to the softmax, we do not have enough registers here
     // to load all of the values (for tile kv = 128), so we loop
     // good values would be either 32 or 64
-    const int kCorrectionTileSize = 16;
+    constexpr int kCorrectionTileSize = 16;
 
     using TMEM_LOAD = SM100_TMEM_LOAD_32dp32b16x;  // 4x32 threads with 64 cols of 32b elem
     using TMEM_STORE = SM100_TMEM_STORE_32dp32b16x;  // 4x32 threads with 64 cols of 32b elem
@@ -903,7 +1191,9 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     float2 scale_f32x2 = make_float2(scale, scale);
 
-    Tensor tTMrO = make_tensor<ElementPV>(make_shape(shape(tTMEM_LOADcO), Int<128 / kCorrectionTileSize>{}));
+    // NOTE: register buffer spans Cols columns (full O width for multistage; a
+    // 128-col head-half for the single-warpgroup head-dim split).
+    Tensor tTMrO = make_tensor<ElementPV>(make_shape(shape(tTMEM_LOADcO), Int<Cols / kCorrectionTileSize>{}));
 
     auto copy_in = [&](int i) {
       Tensor tTMEM_LOADtO_i = tTMEM_LOADtO;
@@ -925,7 +1215,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     //   TMEM_LOAD, FMUL2 scale, TMEM_STORE
     copy_in(0);
 
-    int count = get<2>(TileShape{}) / kCorrectionTileSize;
+    int count = Cols / kCorrectionTileSize;
 
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < count; i++) {
@@ -990,6 +1280,8 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     tTMEM_LOADVtS0.data() = tTMEM_LOADVtS0.data().get() + uint32_t(TmemAllocation::V0);
     Tensor tTMEM_LOADVtS1 = tTMEM_LOADVtS;
     tTMEM_LOADVtS1.data() = tTMEM_LOADVtS1.data().get() + uint32_t(TmemAllocation::V1);
+
+    if constexpr (kIsMultiStage) {
 
     // ignore first signal from softmax as no correction is required
     pipeline_s0_c.consumer_wait(pipeline_s0_c_consumer_state);
@@ -1141,8 +1433,268 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     pipeline_epi.producer_commit(pipeline_epi_producer_state);
     ++pipeline_epi_producer_state;
+
+    } else {
+      // ---------------- Single softmax warpgroup correction (stage 0 only) ------------
+      // Consumes only pipeline_s0_c (softmax0) and pipeline_o; rescales O0 between
+      // PV accumulations, then normalizes/stores the single O0 tile via the epilogue.
+
+      // ignore first signal from softmax (tile 0 needs no correction)
+      pipeline_s0_c.consumer_wait(pipeline_s0_c_consumer_state);
+      pipeline_s0_c.consumer_release(pipeline_s0_c_consumer_state);
+      ++pipeline_s0_c_consumer_state;
+
+      mask_tile_count -= 1;
+      CUTLASS_PRAGMA_NO_UNROLL
+      for (; mask_tile_count > 0; mask_tile_count -= 1) {
+
+        pipeline_s0_c.consumer_wait(pipeline_s0_c_consumer_state);
+
+        Tensor tTMEM_LOADVrS = make_tensor<ElementQK>(shape(tTMEM_LOADVcS));
+        copy(tiled_tmem_loadv, tTMEM_LOADVtS0, tTMEM_LOADVrS);
+
+        float scale = (tTMEM_LOADVrS(kIdxOldRowMax) == tTMEM_LOADVrS(kIdxNewRowMax)) ? 1.0f : ::exp2f(params.scale_softmax_log2 * (tTMEM_LOADVrS(kIdxOldRowMax) - tTMEM_LOADVrS(kIdxNewRowMax)));
+
+        pipeline_o.consumer_wait(pipeline_o_consumer_state);
+
+        bool warp_do_correction = __any_sync(0xFFFFFFFF, scale != 1.0f);
+        if (warp_do_correction) {
+          correction_rescale(scale, uint32_t(TmemAllocation::O0));
+        }
+
+        cutlass::arch::fence_view_async_tmem_store();
+
+        pipeline_o.consumer_release(pipeline_o_consumer_state);
+        ++pipeline_o_consumer_state;
+
+        pipeline_s0_c.consumer_release(pipeline_s0_c_consumer_state);
+        ++pipeline_s0_c_consumer_state;
+      }
+
+      // final: normalize O0 by the global row sum and store via the epilogue
+      pipeline_s0_c.consumer_wait(pipeline_s0_c_consumer_state);
+
+      Tensor tTMEM_LOADVrS = make_tensor<ElementQK>(shape(tTMEM_LOADVcS));
+      copy(tiled_tmem_loadv, tTMEM_LOADVtS0, tTMEM_LOADVrS);
+
+      pipeline_s0_c.consumer_release(pipeline_s0_c_consumer_state);
+      ++pipeline_s0_c_consumer_state;
+
+      pipeline_o.consumer_wait(pipeline_o_consumer_state);
+      pipeline_epi.producer_acquire(pipeline_epi_producer_state);
+
+      Tensor sO = make_tensor(make_smem_ptr(shared_storage_epi.smem_o.data()), typename TensorStorageEpi::SmemLayoutO{});
+      Tensor gLSE = make_tensor(make_gmem_ptr(epilogue.params.ptr_LSE), select<0,3>(problem_shape), epilogue.params.dLSE);
+
+      correction_epilogue(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), _0{}, sO);
+
+      if (epilogue.params.ptr_LSE != nullptr) {
+        int row_idx = get<0>(tTMEM_LOADVcS(_0{})) + get<0>(TileShape{}) * get<0>(blk_coord);
+
+        int row_offset = 0;
+        if constexpr (is_variable_length_v<tuple_element_t<0, ParamsProblemShape>>) {
+          row_offset = get<0>(params_problem_shape).cumulative_length[get<2,1>(blk_coord)];
+        }
+
+        ElementPV lse = cutlass::fast_log(tTMEM_LOADVrS(kIdxFinalRowSum)) + params.scale_softmax * tTMEM_LOADVrS(kIdxFinalRowMax);
+
+        if (row_idx < get<0>(problem_shape)) {
+          gLSE(row_idx + row_offset, get<2>(blk_coord)) = lse;
+        }
+      }
+
+      cutlass::arch::fence_view_async_tmem_load();
+
+      pipeline_o.consumer_release(pipeline_o_consumer_state);
+      ++pipeline_o_consumer_state;
+
+      pipeline_epi.producer_commit(pipeline_epi_producer_state);
+      ++pipeline_epi_producer_state;
+    }
   }
 
+
+  // ---------------- Single softmax warpgroup, head-dim-split correction --------
+  // Runs on TWO correction warpgroups (stream 0 = Correction warps, stream 1 =
+  // repurposed Softmax1 warps). Both read the shared online-softmax stats from V0
+  // (identical rescale factor), each rescales its own 128-col O half between PV
+  // accumulations, and finally normalizes + writes its half into smem_o. The two
+  // halves share the corr->epi pipeline (8 producer warps) so the single TMA
+  // store fires only once both halves are in smem.
+  template<
+    class BlkCoord, class ProblemShape, class ParamsProblemShape,
+    class TensorStorageEpi, class CollectiveEpilogue
+  >
+  CUTLASS_DEVICE auto
+  correction_hd_split(
+      int stream,
+      BlkCoord const& blk_coord,
+      Params const& params, ProblemShape const& problem_shape,
+      ParamsProblemShape const& params_problem_shape,
+      TensorStorageEpi& shared_storage_epi,
+      PipelineC& pipeline_s0_c, typename PipelineC::PipelineState& pipeline_s0_c_consumer_state,
+      PipelineC& pipeline_s1_c, typename PipelineC::PipelineState& pipeline_s1_c_consumer_state,
+      PipelineO& pipeline_o, typename PipelineO::PipelineState& pipeline_o_consumer_state,
+      PipelineE& pipeline_epi, typename PipelineE::PipelineState& pipeline_epi_producer_state,
+      CollectiveEpilogue& epilogue) {
+
+    int mask_tile_count = Mask{}.get_trip_count(blk_coord, TileShape{}, problem_shape);
+    int thread_idx = threadIdx.x % (4 * cutlass::NumThreadsPerWarp);
+
+    Tensor tStS = partition_fragment_C(typename CollectiveMmaQK::TiledMma{}, select<0,1>(TileShapeQK{}));
+    Tensor cS = make_identity_tensor(select<0,1>(TileShapeQK{}));
+    Tensor tScS = typename CollectiveMmaQK::TiledMma{}.get_slice(0).partition_C(cS);
+
+    Tensor tStS_v = tStS.compose(make_layout(make_shape(_128{}, _2{})));
+    Tensor tScS_v = tScS.compose(make_layout(make_shape(_128{}, _2{})));
+
+    using TMEM_LOAD_V = SM100_TMEM_LOAD_32dp32b2x;
+    auto tiled_tmem_loadv = make_tmem_copy(TMEM_LOAD_V{}, tStS_v);
+    auto thr_tmem_loadv  = tiled_tmem_loadv.get_slice(thread_idx);
+
+    Tensor tTMEM_LOADVtS = thr_tmem_loadv.partition_S(tStS_v);
+    Tensor tTMEM_LOADVcS = thr_tmem_loadv.partition_D(tScS_v);
+
+    // V0 / V1 stats regions alternate by tile parity (depth-2 S double-buffer)
+    decltype(tTMEM_LOADVtS) tTMEM_LOADVtVk[2] = { tTMEM_LOADVtS, tTMEM_LOADVtS };
+    tTMEM_LOADVtVk[0].data() = tTMEM_LOADVtVk[0].data().get() + uint32_t(TmemAllocation::V0);
+    tTMEM_LOADVtVk[1].data() = tTMEM_LOADVtVk[1].data().get() + uint32_t(TmemAllocation::V1);
+
+    PipelineC* pc[2] = { &pipeline_s0_c, &pipeline_s1_c };
+    typename PipelineC::PipelineState* pcs[2] = { &pipeline_s0_c_consumer_state, &pipeline_s1_c_consumer_state };
+
+    uint32_t tmem_O = (stream == 0) ? uint32_t(TmemAllocation::O0) : uint32_t(TmemAllocation::O1);
+
+    int n_tiles = mask_tile_count;
+
+    // ignore first stats signal (tile 0 region 0 needs no correction)
+    pc[0]->consumer_wait(*pcs[0]);
+    pc[0]->consumer_release(*pcs[0]);
+    ++(*pcs[0]);
+
+    CUTLASS_PRAGMA_NO_UNROLL
+    for (int t = 1; t < n_tiles; ++t) {
+      int k = t & 1;
+      pc[k]->consumer_wait(*pcs[k]);
+
+      Tensor tTMEM_LOADVrS = make_tensor<ElementQK>(shape(tTMEM_LOADVcS));
+      copy(tiled_tmem_loadv, tTMEM_LOADVtVk[k], tTMEM_LOADVrS);
+
+      float scale = (tTMEM_LOADVrS(kIdxOldRowMax) == tTMEM_LOADVrS(kIdxNewRowMax)) ? 1.0f : ::exp2f(params.scale_softmax_log2 * (tTMEM_LOADVrS(kIdxOldRowMax) - tTMEM_LOADVrS(kIdxNewRowMax)));
+
+      pipeline_o.consumer_wait(pipeline_o_consumer_state);
+
+      bool warp_do_correction = __any_sync(0xFFFFFFFF, scale != 1.0f);
+      if (warp_do_correction) {
+        correction_rescale<kHeadDimColsHalf>(scale, tmem_O);
+      }
+
+      cutlass::arch::fence_view_async_tmem_store();
+
+      pipeline_o.consumer_release(pipeline_o_consumer_state);
+      ++pipeline_o_consumer_state;
+
+      pc[k]->consumer_release(*pcs[k]);
+      ++(*pcs[k]);
+    }
+
+    // final: normalize this O half by the global row sum, store via the epilogue.
+    // final stats live in the last tile's region.
+    int klast = (n_tiles - 1) & 1;
+    pc[klast]->consumer_wait(*pcs[klast]);
+
+    Tensor tTMEM_LOADVrS = make_tensor<ElementQK>(shape(tTMEM_LOADVcS));
+    copy(tiled_tmem_loadv, tTMEM_LOADVtVk[klast], tTMEM_LOADVrS);
+
+    pc[klast]->consumer_release(*pcs[klast]);
+    ++(*pcs[klast]);
+
+    pipeline_o.consumer_wait(pipeline_o_consumer_state);
+    pipeline_epi.producer_acquire(pipeline_epi_producer_state);
+
+    Tensor sO = make_tensor(make_smem_ptr(shared_storage_epi.smem_o.data()), typename TensorStorageEpi::SmemLayoutO{});
+    Tensor sO_full = sO(_,_,_0{});
+    Tensor gLSE = make_tensor(make_gmem_ptr(epilogue.params.ptr_LSE), select<0,3>(problem_shape), epilogue.params.dLSE);
+
+    correction_epilogue_half(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), stream, sO_full);
+
+    if (stream == 0 && epilogue.params.ptr_LSE != nullptr) {
+      int row_idx = get<0>(tTMEM_LOADVcS(_0{})) + get<0>(TileShape{}) * get<0>(blk_coord);
+
+      int row_offset = 0;
+      if constexpr (is_variable_length_v<tuple_element_t<0, ParamsProblemShape>>) {
+        row_offset = get<0>(params_problem_shape).cumulative_length[get<2,1>(blk_coord)];
+      }
+
+      ElementPV lse = cutlass::fast_log(tTMEM_LOADVrS(kIdxFinalRowSum)) + params.scale_softmax * tTMEM_LOADVrS(kIdxFinalRowMax);
+
+      if (row_idx < get<0>(problem_shape)) {
+        gLSE(row_idx + row_offset, get<2>(blk_coord)) = lse;
+      }
+    }
+
+    cutlass::arch::fence_view_async_tmem_load();
+
+    pipeline_o.consumer_release(pipeline_o_consumer_state);
+    ++pipeline_o_consumer_state;
+
+    pipeline_epi.producer_commit(pipeline_epi_producer_state);
+    ++pipeline_epi_producer_state;
+  }
+
+  // Head-split empty-KV path: each of the two correction warpgroups commits the
+  // shared corr->epi pipeline once (stream 0 zeroes the whole O tile + writes LSE)
+  // so the single epilogue store sees a fully-written, zeroed smem tile.
+  template<
+    class BlkCoord, class ProblemShape, class ParamsProblemShape,
+    class TensorStorageEpi, class CollectiveEpilogue
+  >
+  CUTLASS_DEVICE auto
+  correction_empty_hd_split(
+      int stream,
+      BlkCoord const& blk_coord,
+      Params const& params, ProblemShape const& problem_shape,
+      ParamsProblemShape const& params_problem_shape,
+      TensorStorageEpi& shared_storage_epi,
+      PipelineE& pipeline_epi, typename PipelineE::PipelineState& pipeline_epi_producer_state,
+      CollectiveEpilogue& epilogue) {
+
+    pipeline_epi.producer_acquire(pipeline_epi_producer_state);
+
+    Tensor sO = make_tensor(make_smem_ptr(shared_storage_epi.smem_o.data()), typename TensorStorageEpi::SmemLayoutO{});
+    Tensor gLSE = make_tensor(make_gmem_ptr(epilogue.params.ptr_LSE), select<0,3>(problem_shape), epilogue.params.dLSE);
+    float lse = -INFINITY;
+    int thread_idx = threadIdx.x % (4 * NumThreadsPerWarp);
+
+    if (stream == 0) {
+      using ElementOut = typename CollectiveEpilogue::ElementOut;
+      Tensor sO0 = sO(_,_,_0{});
+      auto tiled_copy = make_cotiled_copy(
+          Copy_Atom<UniversalCopy<uint32_t>, ElementOut>{},
+          make_ordered_layout(make_shape(_128{}, Int<sizeof(uint32_t) / sizeof(ElementOut)>{}), Step<_1, _0>{}),
+          sO0.layout());
+      auto thr_copy = tiled_copy.get_slice(thread_idx);
+      auto tOgO = thr_copy.partition_D(sO0);
+      auto tOrO = make_tensor<ElementOut>(shape(tOgO));
+      clear(tOrO);
+      copy(tiled_copy, tOrO, tOgO);
+
+      if (epilogue.params.ptr_LSE != nullptr) {
+        int row_idx = thread_idx + get<0>(TileShape{}) * get<0>(blk_coord);
+        int row_offset = 0;
+        if constexpr (is_variable_length_v<tuple_element_t<0, ParamsProblemShape>>) {
+          row_offset = get<0>(params_problem_shape).cumulative_length[get<2,1>(blk_coord)];
+        }
+        if (row_idx < get<0>(problem_shape)) {
+          gLSE(row_idx + row_offset, get<2>(blk_coord)) = lse;
+        }
+      }
+    }
+
+    cutlass::arch::fence_view_async_shared();
+    pipeline_epi.producer_commit(pipeline_epi_producer_state);
+    ++pipeline_epi_producer_state;
+  }
 
   template<
     class BlkCoord, class ProblemShape, class ParamsProblemShape,
