@@ -93,7 +93,10 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
   using ClusterShape = Shape<_1, _1, _1>;
 
-  static const int Alignment = 128 / sizeof_bits_v<Element>;
+  // F8F6F4 sub-byte (4-bit e2m1) requires 64B (=128-elt) inner alignment for TMA
+  // (get_input_alignment_bits: 16U4 format). The default 128/bits gives 32 for 4-bit,
+  // which fails sm1xx_gemm_is_aligned -> no collective. Bump 4-bit to 128.
+  static const int Alignment = (sizeof_bits_v<Element> == 4) ? 128 : (128 / sizeof_bits_v<Element>);
 
   using TileShapeQK = decltype(shape_div(TileShape{}, ThreadShape{}));
 
