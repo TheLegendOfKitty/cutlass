@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 
 NVCC=${NVCC:-nvcc}
-FLAGS="-O3 -std=c++17 -gencode arch=compute_110a,code=sm_110a --expt-relaxed-constexpr"
+FLAGS="-O3 -DNDEBUG -std=c++17 -gencode arch=compute_110a,code=sm_110a --expt-relaxed-constexpr"
 INC="-I../../include -I../../tools/util/include -I../common"
 
 for ex in thor_bf16_2sm thor_fp8_2sm thor_int8_2sm thor_nvfp4_2sm thor_mxfp8_2sm; do

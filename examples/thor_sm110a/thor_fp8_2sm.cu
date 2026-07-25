@@ -1,11 +1,13 @@
 /***************************************************************************************************
  * Thor (Jetson AGX Thor, sm_110a) winning-config example: plain FP8 (e4m3) GEMM.
  *
- * Board-measured winner (thor-bench SEARCH_LOG "BURST CEILING LADDER", 2026-07-22):
- *   2-SM dynamic-cluster biggest-tile class, bf16 C, e4m3-out:
- *   450.9 TF/s burst @ 4096x8192x8192 = 93.8% of the 480.7 TF/s fp8 roofline
- *   (20 SM x 16384 FLOP/clk @ 1467MHz). Block scales cost ~3% on this chip
- *   (plain fp8 451 vs MXFP8 438) — plain e4m3 is the fp8 config of record.
+ * Board-measured winner class: 256x256x128 2sm dynamic-cluster, bf16 C,
+ * e4m3-out. CERTIFIED 2026-07-25 (cooled/pinned 1467): 230.2 TF/s @
+ * 4096x8192x8192 (47.9% of the 480.7 roofline; beats the library kernel's
+ * plain-default 152.7); 363.9 @ 4096^3 with --swizzle=1 (L2-resident cube).
+ * The historical "450.9" was the profiler search's own 4096^3 validation
+ * shape (see README). NOTE: mxfp8 (334.5) beats plain fp8 at the streaming
+ * shape on Thor — consider thor_mxfp8_2sm for bandwidth-bound work.
  *
  * Same Thor rules as thor_bf16_2sm.cu: dynamic cluster (2,1,1) through
  * KernelHardwareInfo (static clusters collapse), -gencode with the 'a',
@@ -64,7 +66,7 @@ using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     ElementAcc, ElementAcc,
     ElementC, LayoutC, 8,
     ElementD, LayoutC, 16,
-    cutlass::epilogue::TmaWarpSpecialized2Sm,
+    cutlass::epilogue::collective::EpilogueScheduleAuto,
     cutlass::epilogue::fusion::LinearCombination<ElementD, ElementAcc, ElementC, ElementAcc>
   >::CollectiveOp;
 
@@ -99,6 +101,9 @@ int main(int argc, char** argv) {
   int k = arg_int(argc, argv, "--k", 8192);
   int iterations = arg_int(argc, argv, "--iterations", 20);
   int swizzle = arg_int(argc, argv, "--swizzle", -1);
+  int cx = arg_int(argc, argv, "--cx", 2);      // measured-best runtime config
+  int cy = arg_int(argc, argv, "--cy", 1);      // (explicit config sweeps)
+  int raster = arg_int(argc, argv, "--raster", 0);  // 0=heuristic 1=alongM 2=alongN
 
   cudaDeviceProp props;
   CK(cudaGetDeviceProperties(&props, 0));
@@ -131,7 +136,7 @@ int main(int argc, char** argv) {
   cutlass::KernelHardwareInfo hw;
   hw.device_id = 0;
   hw.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
-  hw.cluster_shape          = dim3(2, 1, 1);
+  hw.cluster_shape          = dim3(cx, cy, 1);   // --cx/--cy: preferred cluster
   hw.cluster_shape_fallback = dim3(2, 1, 1);
 
   typename Gemm::Arguments args{
@@ -143,6 +148,8 @@ int main(int argc, char** argv) {
   };
   long long panel = 1LL * (m > n ? m : n) * k;      // 1B/elem operands
   args.scheduler.max_swizzle_size = swizzle >= 0 ? swizzle : (panel > (32LL << 20) ? 8 : 0);
+  using RO = decltype(args.scheduler.raster_order);
+  args.scheduler.raster_order = raster == 1 ? RO::AlongM : raster == 2 ? RO::AlongN : RO::Heuristic;
 
   Gemm gemm;
   auto st = gemm.can_implement(args);

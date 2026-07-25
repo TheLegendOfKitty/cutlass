@@ -1,15 +1,16 @@
 /***************************************************************************************************
  * Thor (Jetson AGX Thor, sm_110a) winning-config example: bf16 GEMM.
  *
- * Board-measured winner (thor-bench SEARCH_LOG, 2026-07):
- *   - burst ceiling:    2-SM dynamic-cluster 256x256 tile, void-C, bf16-out
- *                       220.7 TF/s = 91.8% of the 240.4 TF/s bf16 roofline
- *                       (== cuBLASLt parity in burst)
- *   - sustained winner: 2-SM dynamic-cluster 256x128 tile + TMA epilogue
- *                       (the 256x256 2sm tile with a real C operand fails
- *                       can_implement on Thor — this 256x128 config is the
- *                       one that launches everywhere; it is the tile the
- *                       llm.c backend ships)
+ * Board-measured winner: 256x256x64 2sm dynamic-cluster, void-C, bf16-out,
+ * EpilogueScheduleAuto. CERTIFIED 2026-07-25 (cooled/pinned 1467):
+ *   103.8 TF/s @ 4096x8192x8192 with cluster (4,1) + raster ALONG-N (the
+ *     2x lever vs heuristic) — honest streaming-regime number, memory-bound;
+ *   221.5 TF/s = 92% of roofline @ 3072^3 with --raster=1 (L2-resident).
+ * The historical "220.7 @ big shape" was the profiler search's own 3072^3
+ * validation shape. The old "256x256 2sm fails can_implement" lore was the
+ * forced TmaWarpSpecialized2Sm epilogue (smem carveout starves mainloop
+ * stages) — ScheduleAuto's direct-store epilogue launches and wins. For
+ * beta=1/bias variants (real C), llm.c ships a 256x128 TMA-epi config.
  *
  * The load-bearing details, all measured on the board:
  *   1. Thor accepts the SM100 (tcgen05/UMMA) CUTLASS path natively with
@@ -72,7 +73,7 @@ using LayoutC = cutlass::layout::ColumnMajor;
 #define THOR_TM 256
 #endif
 #ifndef THOR_TN
-#define THOR_TN 128
+#define THOR_TN 256
 #endif
 using TileShape    = Shape<Int<THOR_TM>, Int<THOR_TN>, _64>;
 using ClusterShape = Shape<int, int, _1>;             // dynamic cluster (rule 2)
@@ -82,10 +83,10 @@ using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     TileShape, ClusterShape,
     cutlass::epilogue::collective::EpilogueTileAuto,
     ElementAcc, ElementAcc,
+    void, LayoutC, 0,                        // void-C: the burst-winner config
     ElementCD, LayoutC, 8,
-    ElementCD, LayoutC, 8,
-    cutlass::epilogue::TmaWarpSpecialized2Sm,
-    cutlass::epilogue::fusion::LinearCombination<ElementCD, ElementAcc, ElementCD, ElementAcc>
+    cutlass::epilogue::collective::EpilogueScheduleAuto,
+    cutlass::epilogue::fusion::LinearCombination<ElementCD, ElementAcc, void, ElementAcc>
   >::CollectiveOp;
 
 using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
@@ -118,7 +119,12 @@ int main(int argc, char** argv) {
   int n = arg_int(argc, argv, "--n", 8192);
   int k = arg_int(argc, argv, "--k", 8192);
   int iterations = arg_int(argc, argv, "--iterations", 20);
-  int swizzle = arg_int(argc, argv, "--swizzle", -1);   // -1 = the L2 panel rule
+  int swizzle = arg_int(argc, argv, "--swizzle", 1);
+  int cx = arg_int(argc, argv, "--cx", 4);      // measured-best runtime config
+  int cy = arg_int(argc, argv, "--cy", 1);      // (explicit config sweeps)
+  int raster = arg_int(argc, argv, "--raster", 2);  // 0=heuristic 1=alongM 2=alongN
+  int reinit = arg_int(argc, argv, "--reinit", 0);  // re-initialize per timed launch
+  int intfill = arg_int(argc, argv, "--intfill", 0); // small-integer operand fill
 
   cudaDeviceProp props;
   CK(cudaGetDeviceProperties(&props, 0));
@@ -138,8 +144,13 @@ int main(int argc, char** argv) {
   std::vector<ElementAB> ha((size_t)m * k), hb((size_t)n * k);
   std::mt19937 rng(123);
   std::uniform_real_distribution<float> ud(-1.f, 1.f);
-  for (auto& v : ha) v = ElementAB(ud(rng));
-  for (auto& v : hb) v = ElementAB(ud(rng));
+  if (intfill) {
+    for (auto& v : ha) v = ElementAB(float((int)(rng() % 5) - 2));
+    for (auto& v : hb) v = ElementAB(float((int)(rng() % 5) - 2));
+  } else {
+    for (auto& v : ha) v = ElementAB(ud(rng));
+    for (auto& v : hb) v = ElementAB(ud(rng));
+  }
 
   ElementAB *da, *db; ElementCD *dd;
   CK(cudaMalloc(&da, ha.size() * sizeof(ElementAB)));
@@ -151,7 +162,7 @@ int main(int argc, char** argv) {
   cutlass::KernelHardwareInfo hw;
   hw.device_id = 0;
   hw.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
-  hw.cluster_shape          = dim3(2, 1, 1);            // the dynamic 2-SM cluster
+  hw.cluster_shape          = dim3(cx, cy, 1);          // --cx/--cy: preferred cluster
   hw.cluster_shape_fallback = dim3(2, 1, 1);
 
   typename Gemm::Arguments args{
@@ -164,6 +175,8 @@ int main(int argc, char** argv) {
   // Swizzle pays iff the streamed panel overflows the 32MB L2 (Ozaki rule).
   long long panel = 2LL * (m > n ? m : n) * k;
   args.scheduler.max_swizzle_size = swizzle >= 0 ? swizzle : (panel > (32LL << 20) ? 8 : 0);
+  using RO = decltype(args.scheduler.raster_order);
+  args.scheduler.raster_order = raster == 1 ? RO::AlongM : raster == 2 ? RO::AlongN : RO::Heuristic;
 
   Gemm gemm;
   auto st = gemm.can_implement(args);
@@ -198,10 +211,10 @@ int main(int argc, char** argv) {
 
   cudaEvent_t e0, e1;
   CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-  for (int i = 0; i < 3; ++i) gemm.run();
+  for (int i = 0; i < 3; ++i) { if (reinit) gemm.initialize(args, ws); gemm.run(); }
   CK(cudaDeviceSynchronize());
   CK(cudaEventRecord(e0));
-  for (int i = 0; i < iterations; ++i) gemm.run();
+  for (int i = 0; i < iterations; ++i) { if (reinit) gemm.initialize(args, ws); gemm.run(); }
   CK(cudaEventRecord(e1));
   CK(cudaDeviceSynchronize());
   float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));

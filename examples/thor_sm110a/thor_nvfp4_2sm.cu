@@ -12,8 +12,11 @@
     CUTLASS-profiler reproduction of the 878-TOPS forum result, 2026-07-22):
 
       cutlass3x_sm100_bstensorop_gemm_ue4m3xf4_ue4m3xf4_f32_f16_e5m2_256x256x256
-      (2-SM dynamic cluster) = 868.4 TF/s burst @ 4096x8192x8192, pinned
-      1467 MHz = 90.3% of Thor's 961.4 TF/s dense-nvfp4 roofline.
+      (2-SM dynamic cluster). CERTIFIED 2026-07-25, cooled/pinned 1467:
+      703.1 TF/s @ 4096x8192x8192 (73.1% of the 961.4 roofline; == the
+      library kernel exactly), 658.5 @ 6144^3. Historical "868.4" was the
+      profiler search's own 6144^3 L2-resident validation shape (see
+      README trap list).
 
     This file instantiates that exact configuration:
       - A/B: nv_float4_t<e2m1> with ue4m3 block scales
@@ -22,7 +25,9 @@
       - MMA tile 256x256x256, KernelTmaWarpSpecialized2SmNvf4Sm100
       - RUNTIME cluster (2,1,1) via KernelHardwareInfo — static clusters
         collapse to ~0.5 TF/s on Thor; the dynamic-cluster 2sm class is the
-        one the hardware accelerates.
+        one the hardware accelerates. Epi tile MUST be pinned to
+        Shape<128,64> (EpilogueTileAuto starves mainloop stages: -40%).
+        Build with -DNDEBUG (device asserts cost another 40%).
 
     Numbers are BURST (<=8s). Under sustained >=1s loops this kernel family
     trips Thor's OC2 power governor and plateaus ~480-550 TF/s.
@@ -33,7 +38,7 @@
         -I../common thor_nvfp4_2sm.cu -o thor_nvfp4_2sm
 
     Run:  ./thor_nvfp4_2sm --m=1024 --n=1024 --k=1024          (verified)
-          ./thor_nvfp4_2sm --m=4096 --n=8192 --k=8192          (ladder shape)
+          ./thor_nvfp4_2sm --m=4096 --n=8192 --k=8192          (703 TF/s)
 */
 
 #include <iostream>
@@ -83,8 +88,8 @@ constexpr int AlignmentB  = 32;
 
 using         ElementD    = cutlass::float_e5m2_t;      // narrow-out winner
 using         ElementC    = cutlass::half_t;
-using         LayoutCTag  = cutlass::layout::RowMajor;
-using         LayoutDTag  = cutlass::layout::RowMajor;
+using         LayoutCTag  = cutlass::layout::ColumnMajor;   // tnn, as the library winner
+using         LayoutDTag  = cutlass::layout::ColumnMajor;
 constexpr int AlignmentD  = 128 / cutlass::sizeof_bits<ElementD>::value;
 constexpr int AlignmentC  = 128 / cutlass::sizeof_bits<ElementC>::value;
 
@@ -98,7 +103,7 @@ using ClusterShape        = Shape<int,int,_1>;          // RUNTIME cluster (Thor
 using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     ArchTag, OperatorClass,
     MmaTileShape, ClusterShape,
-    cutlass::epilogue::collective::EpilogueTileAuto,
+    cute::Shape<cute::_128, cute::_64>,     // library winner pins the epi tile
     ElementAccumulator, ElementAccumulator,
     ElementC, LayoutCTag, AlignmentC,
     ElementD, LayoutDTag, AlignmentD,
@@ -171,15 +176,16 @@ struct Options {
   float alpha, beta;
   int iterations;
   int m, n, k;
-  int swizzle = 0;
+  int swizzle = 1;
   int verify = -1;    // -1: auto (skip host reference above 2^31 MACs)
+  int cx = 2, cy = 1; // measured-best runtime config (explicit sweeps)
+  int raster = 1;     // 0=heuristic 1=alongM 2=alongN
 
   Options():
     help(false),
     m(1024), n(1024), k(1024),
     alpha(1.f), beta(0.f),
-    iterations(10),
-    swizzle(0)
+    iterations(10)
   { }
 
   void parse(int argc, char const **args) {
@@ -198,6 +204,9 @@ struct Options {
     cmd.get_cmd_line_argument("iterations", iterations);
     cmd.get_cmd_line_argument("swizzle", swizzle);
     cmd.get_cmd_line_argument("verify", verify);
+    cmd.get_cmd_line_argument("cx", cx);
+    cmd.get_cmd_line_argument("cy", cy);
+    cmd.get_cmd_line_argument("raster", raster);
   }
 
   std::ostream & print_usage(std::ostream &out) const {
@@ -339,10 +348,13 @@ typename Gemm::Arguments args_from_options(const Options &options)
   arguments.hw_info.device_id = 0;
   arguments.hw_info.sm_count =
       cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
-  arguments.hw_info.cluster_shape          = dim3(2,1,1);
+  arguments.hw_info.cluster_shape          = dim3(options.cx, options.cy, 1);
   arguments.hw_info.cluster_shape_fallback = dim3(2,1,1);
 
   arguments.scheduler.max_swizzle_size = options.swizzle;
+  using RO = decltype(arguments.scheduler.raster_order);
+  arguments.scheduler.raster_order = options.raster == 1 ? RO::AlongM
+                                   : options.raster == 2 ? RO::AlongN : RO::Heuristic;
   return arguments;
 }
 

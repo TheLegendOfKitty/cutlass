@@ -3,9 +3,10 @@
  *
  * Board-measured winner (thor-bench SEARCH_LOG "OZAKI-IN-CUTLASS", 2026-07):
  *   tile 256x256x128, 2-SM dynamic cluster (2,1,1), scheduler swizzle 8:
- *   290 TOPS @ 4096x8192x8192 (beats cuBLASLt/nvjet's 264); isolated int8
- *   ceiling 377 TOPS. This exact instantiation is the GEMM backend of the
- *   Ozaki fp64-emulation pipeline (ozaki64, 14.5 TF/s fp64-equivalent).
+ *   CERTIFIED 2026-07-25 (cooled/pinned): 321.4 TOPS @ 4096x8192x8192
+ *   (beats cuBLASLt/nvjet's 264; isolated ceiling 377); 310.4 @ 4096^3.
+ *   This instantiation is the GEMM backend of the Ozaki fp64-emulation
+ *   pipeline (ozaki64, 14.5 TF/s fp64-equivalent).
  *
  * Two Thor findings baked in:
  *   - int8 == fp8 on Thor tensor cores (same 16384 ops/clk/SM; ncu-verified
@@ -57,7 +58,7 @@ using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     int32_t, int32_t,
     void, LayoutC, 0,                                  // void-C: +7% on beta=0 (measured)
     int32_t, LayoutC, 4,
-    cutlass::epilogue::TmaWarpSpecialized2Sm,
+    cutlass::epilogue::collective::EpilogueScheduleAuto,
     cutlass::epilogue::fusion::LinearCombination<int32_t, int32_t, void, int32_t>
   >::CollectiveOp;
 
@@ -92,6 +93,9 @@ int main(int argc, char** argv) {
   int k = arg_int(argc, argv, "--k", 8192);
   int iterations = arg_int(argc, argv, "--iterations", 20);
   int swizzle = arg_int(argc, argv, "--swizzle", -1);
+  int cx = arg_int(argc, argv, "--cx", 2);      // measured-best runtime config
+  int cy = arg_int(argc, argv, "--cy", 1);      // (explicit config sweeps)
+  int raster = arg_int(argc, argv, "--raster", 0);  // 0=heuristic 1=alongM 2=alongN
 
   cudaDeviceProp props;
   CK(cudaGetDeviceProperties(&props, 0));
@@ -123,7 +127,7 @@ int main(int argc, char** argv) {
   cutlass::KernelHardwareInfo hw;
   hw.device_id = 0;
   hw.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
-  hw.cluster_shape          = dim3(2, 1, 1);
+  hw.cluster_shape          = dim3(cx, cy, 1);   // --cx/--cy: preferred cluster
   hw.cluster_shape_fallback = dim3(2, 1, 1);
 
   typename Gemm::Arguments args{
@@ -135,6 +139,8 @@ int main(int argc, char** argv) {
   };
   long long panel = 1LL * (m > n ? m : n) * k;
   args.scheduler.max_swizzle_size = swizzle >= 0 ? swizzle : (panel > (32LL << 20) ? 8 : 0);
+  using RO = decltype(args.scheduler.raster_order);
+  args.scheduler.raster_order = raster == 1 ? RO::AlongM : raster == 2 ? RO::AlongN : RO::Heuristic;
 
   Gemm gemm;
   auto st = gemm.can_implement(args);

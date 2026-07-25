@@ -8,12 +8,14 @@
 /*! \file
     \brief Thor (sm_110a) winning-config example: MXFP8 block-scaled GEMM.
 
-    Board-measured winner (thor-bench SEARCH_LOG "BURST CEILING LADDER",
-    2026-07-22): MXFP8 (ue8m0 scales) 2-SM dynamic-cluster class, e5m2-out:
-    438.3 TF/s burst @ 4096x8192x8192, pinned 1467 MHz = 91.2% of the
-    480.7 TF/s fp8-rate roofline. Block scales cost ~3% vs plain e4m3
-    (450.9); MX-scaled OUTPUT generation costs ~40% — avoid it unless the
-    consumer needs MX-formatted activations.
+    Board-measured winner: MXFP8 (ue8m0 scales) 256x256x128 2sm
+    dynamic-cluster, void-C, e5m2-out. CERTIFIED 2026-07-25 (cooled/pinned
+    1467): 334.5 TF/s @ 4096x8192x8192 (69.6% of the 480.7 fp8-rate
+    roofline) with cluster (2,1) + swizzle 8 — BEATS plain fp8 (230.2) at
+    the streaming shape. 328.4 @ 4096^3. The historical "438.3" was the
+    profiler search's own 4096^3 L2-resident shape. MX-scaled OUTPUT
+    generation costs ~40% — avoid unless the consumer needs MX activations.
+    Swizzle 8 is the 2.8x lever here (117 -> 334); it is the default.
 
     This file instantiates:
       - A/B: mx_float8_t<e4m3> with ue8m0 block scales (block 32)
@@ -86,8 +88,8 @@ constexpr int AlignmentB  = 16;
 
 using         ElementD    = cutlass::float_e5m2_t;      // narrow-out winner
 using         ElementC    = cutlass::bfloat16_t;
-using         LayoutCTag  = cutlass::layout::RowMajor;
-using         LayoutDTag  = cutlass::layout::RowMajor;
+using         LayoutCTag  = cutlass::layout::ColumnMajor;   // tnn, as the library winner
+using         LayoutDTag  = cutlass::layout::ColumnMajor;
 constexpr int AlignmentD  = 128 / cutlass::sizeof_bits<ElementD>::value;
 constexpr int AlignmentC  = 128 / cutlass::sizeof_bits<ElementC>::value;
 
@@ -103,9 +105,9 @@ using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBui
     MmaTileShape, ClusterShape,
     cutlass::epilogue::collective::EpilogueTileAuto,
     ElementAccumulator, ElementAccumulator,
-    ElementC, LayoutCTag, AlignmentC,
+    void, LayoutCTag, 0,                     // void-C: the library winner config
     ElementD, LayoutDTag, AlignmentD,
-    cutlass::epilogue::TmaWarpSpecialized2Sm
+    cutlass::epilogue::collective::EpilogueScheduleAuto
   >::CollectiveOp;
 
 using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
@@ -174,15 +176,16 @@ struct Options {
   float alpha, beta;
   int iterations;
   int m, n, k;
-  int swizzle = 0;
+  int swizzle = 8;
   int verify = -1;    // -1: auto (skip host reference above 2^31 MACs)
+  int cx = 2, cy = 1; // measured-best runtime config (explicit sweeps)
+  int raster = 0;     // 0=heuristic 1=alongM 2=alongN
 
   Options():
     help(false),
     m(1024), n(1024), k(1024),
     alpha(1.f), beta(0.f),
-    iterations(10),
-    swizzle(0)
+    iterations(10)
   { }
 
   void parse(int argc, char const **args) {
@@ -201,6 +204,9 @@ struct Options {
     cmd.get_cmd_line_argument("iterations", iterations);
     cmd.get_cmd_line_argument("swizzle", swizzle);
     cmd.get_cmd_line_argument("verify", verify);
+    cmd.get_cmd_line_argument("cx", cx);
+    cmd.get_cmd_line_argument("cy", cy);
+    cmd.get_cmd_line_argument("raster", raster);
   }
 
   std::ostream & print_usage(std::ostream &out) const {
@@ -333,7 +339,7 @@ typename Gemm::Arguments args_from_options(const Options &options)
     },
     {
       {options.alpha, options.beta},
-      block_C.device_data(), stride_C,
+      nullptr, stride_C,                     // kernel C is void
       block_D.device_data(), stride_D
     }
   };
@@ -342,10 +348,13 @@ typename Gemm::Arguments args_from_options(const Options &options)
   arguments.hw_info.device_id = 0;
   arguments.hw_info.sm_count =
       cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
-  arguments.hw_info.cluster_shape          = dim3(2,1,1);
+  arguments.hw_info.cluster_shape          = dim3(options.cx, options.cy, 1);
   arguments.hw_info.cluster_shape_fallback = dim3(2,1,1);
 
   arguments.scheduler.max_swizzle_size = options.swizzle;
+  using RO = decltype(arguments.scheduler.raster_order);
+  arguments.scheduler.raster_order = options.raster == 1 ? RO::AlongM
+                                   : options.raster == 2 ? RO::AlongN : RO::Heuristic;
   return arguments;
 }
 
