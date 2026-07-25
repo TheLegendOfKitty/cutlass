@@ -51,6 +51,18 @@ builder under `EpilogueScheduleAuto` — `Sm90ColBroadcast` (s_a),
 `Sm90RowBroadcast` (s_b, bias), ternary `homogeneous_multiply_add`, and the
 argument tree mirrors the visitor tree as nested braces with the op last.
 
+**MXFP8 variant** (`thor_mxfp8_dequant_2sm.cu`): the same EVT on the
+block-scaled mxfp8 mainloop (ue8m0 block-32 scales inside the MMA + the
+outer per-token/per-channel scales). Verified through the full MX+dequant
+chain (3.8e-3, runtime-M). Verdict: **the mxfp8 mainloop's 334-class edge
+does NOT survive the serving epilogue** — with bf16 row-major D it lands at
+~240 TF/s median with 5-17% run-to-run variance (vs fp8-dequant's stable
+227.0 ±0.4%). The 334.5 plain-mxfp8 number depended on the e5m2 col-major
+void-C output; once the output stream is bf16 row-major, both mainloops hit
+the same store-side wall. swizzle=8 is still mandatory (2.3×) and along-M
+raster is the default. Use the mxfp8 variant only if you want MX block
+scales for quantization quality; for speed, fp8-dequant is the pick.
+
 ## Baked-in per-dtype runtime configs (all measured optima)
 
 | dtype | cluster (pref/fallback) | swizzle | raster |
