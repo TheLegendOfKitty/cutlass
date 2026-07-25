@@ -32,6 +32,25 @@ against the profiler binaries kernel-for-kernel).
 Surprise finding: with correct per-dtype runtime configs, **block-scaled
 MXFP8 (334.5) beats plain fp8 (230.2)** at the streaming shape on Thor.
 
+## W8A8 scaled-mm: `thor_fp8_dequant_2sm.cu`
+
+The serving pattern on the fp8 winner class, with a custom EVT epilogue:
+
+    D[i,j] = s_a[i] * s_b[j] * acc[i,j] + bias[j]
+
+e4m3 A (row, per-token scales s_a[M]) x e4m3 B (col, per-channel s_b[N]),
+fp32 compute, optional fp32 bias[N] (nullptr = free no-op), bf16 row-major D.
+M is runtime-variable (only K%16, N%8 required — M=777 verified). Certified
+2026-07-25: **227.0 TF/s @ 4096x8192x8192** vs 234.3 plain-fp8 same-session
+— the entire fused dequant chain + bf16-out costs **3%**, vs ~1.1 ms (+45%)
+for a separate dequant/bias pass over D at LPDDR speeds. M-sweep @ N=K=8192:
+190.7 @ M=512, 259.5 @ 2048, 237.2 @ 8192, 246.8 @ 16384.
+
+EVT recipe (the part worth stealing): `Sm90EVT` nodes compose with the Sm100
+builder under `EpilogueScheduleAuto` — `Sm90ColBroadcast` (s_a),
+`Sm90RowBroadcast` (s_b, bias), ternary `homogeneous_multiply_add`, and the
+argument tree mirrors the visitor tree as nested braces with the op last.
+
 ## Baked-in per-dtype runtime configs (all measured optima)
 
 | dtype | cluster (pref/fallback) | swizzle | raster |
