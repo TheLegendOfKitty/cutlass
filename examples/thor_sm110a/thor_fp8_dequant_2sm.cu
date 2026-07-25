@@ -11,7 +11,9 @@
  * the next layer. M is runtime-variable (token count) — only K%16 and N%8
  * are required by TMA alignment.
  *
- * Mainloop is the certified thor_fp8_2sm winner class: 256x256x128, 2sm
+ * Mainloop: 256x128x128 (TN=128 autotuned: 241.9 TF/s +-0.3% vs the
+ * 256x256 tile's noisy 227-236 band; wins at M=512/4096/8192, loses ~12%
+ * only at M~2048 — build -DTHOR_TN=256 for M-2048-heavy workloads), 2sm
  * dynamic cluster (2,1)/(2,1), KernelTmaWarpSpecialized2SmSm100, -DNDEBUG.
  * The epilogue is a custom EVT (Sm90EVT nodes + EpilogueScheduleAuto — the
  * combination example 71 certifies on the Sm100 builder):
@@ -63,7 +65,7 @@ using LayoutD = cutlass::layout::RowMajor;      // [M,N] N-contiguous, feeds nex
 #define THOR_TM 256
 #endif
 #ifndef THOR_TN
-#define THOR_TN 256
+#define THOR_TN 128
 #endif
 using TileShape    = Shape<Int<THOR_TM>, Int<THOR_TN>, _128>;
 using ClusterShape = Shape<int, int, _1>;       // dynamic cluster (Thor rule 1)
@@ -91,7 +93,11 @@ using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     ElementAcc, ElementAcc,
     void, LayoutD, 0,                            // no C source: bias rides the EVT
     ElementD, LayoutD, 8,
+#ifdef THOR_EPI_TMA
+    cutlass::epilogue::TmaWarpSpecialized2Sm,
+#else
     cutlass::epilogue::collective::EpilogueScheduleAuto,
+#endif
     EVTDequant
   >::CollectiveOp;
 

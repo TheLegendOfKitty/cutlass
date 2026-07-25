@@ -85,7 +85,11 @@ using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     ElementAcc, ElementAcc,
     void, LayoutD, 0,
     ElementD, LayoutD, 8,
+#ifdef THOR_EPI_TMA
+    cutlass::epilogue::TmaWarpSpecialized2Sm,
+#else
     cutlass::epilogue::collective::EpilogueScheduleAuto,
+#endif
     EVTDequant
   >::CollectiveOp;
 

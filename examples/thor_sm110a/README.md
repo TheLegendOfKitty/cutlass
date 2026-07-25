@@ -41,10 +41,15 @@ The serving pattern on the fp8 winner class, with a custom EVT epilogue:
 e4m3 A (row, per-token scales s_a[M]) x e4m3 B (col, per-channel s_b[N]),
 fp32 compute, optional fp32 bias[N] (nullptr = free no-op), bf16 row-major D.
 M is runtime-variable (only K%16, N%8 required — M=777 verified). Certified
-2026-07-25: **227.0 TF/s @ 4096x8192x8192** vs 234.3 plain-fp8 same-session
-— the entire fused dequant chain + bf16-out costs **3%**, vs ~1.1 ms (+45%)
-for a separate dequant/bias pass over D at LPDDR speeds. M-sweep @ N=K=8192:
-190.7 @ M=512, 259.5 @ 2048, 237.2 @ 8192, 246.8 @ 16384.
+2026-07-25 (ncu-tuned, TN=128 tile): **241.9 TF/s ±0.3% @ 4096x8192x8192**
+vs 234.3 plain-fp8 — the fused dequant chain + bf16-out is effectively FREE
+(ncu: ALU/FMA pipes 1.1%; isolated single-launch ceiling 333 TF/s = 69%
+tensor duty; the rest is the back-to-back streaming regime, not the
+epilogue). A separate dequant/bias pass over D would cost ~+45% at LPDDR
+speeds. M-sweep @ N=K=8192: 206.0 @ M=512, 228.2 @ 2048, 241.9 @ 4096,
+255.9 @ 8192. The 256x256 tile (-DTHOR_TN=256) wins only around M≈2048
+(260) but is noisy (±5%) elsewhere — TN=128's N-tile store/L2 pattern is
+what kills the variance.
 
 EVT recipe (the part worth stealing): `Sm90EVT` nodes compose with the Sm100
 builder under `EpilogueScheduleAuto` — `Sm90ColBroadcast` (s_a),
@@ -62,7 +67,14 @@ swizzle, 42 cooled points + confirmations, 2026-07-25):
   passes and results are garbage (per-CTA M=64 breaks the broadcast
   indexing; the built-in per-run verification catches it). Keep 256-M.
 - mxfp8-dequant's best raster is heuristic: 262 TF/s median at the big
-  shape (~10% over fp8-dequant) but with +-8% run-to-run variance.
+  shape but ±8% run-to-run variance. **TN=128 kills the variance for both
+  dtypes** (the 256-wide N tile's store/L2 pattern was the noise source) —
+  but stable mxfp8@TN128 (235.6) then loses to stable fp8@TN128 (241.9),
+  which settles the serving question: **fp8-dequant TN=128 is the pick.**
+- ncu (isolated): the EVT is free (ALU/FMA ~1%); fp8-dequant hits 333 TF/s
+  single-launch (69% tensor duty). mxfp8's direct-store epilogue writes
+  3.6× amplified sectors with row-major bf16 D (its TMA-epi variant,
+  -DTHOR_EPI_TMA, doesn't recover the difference).
 
 **MXFP8 variant** (`thor_mxfp8_dequant_2sm.cu`): the same EVT on the
 block-scaled mxfp8 mainloop (ue8m0 block-32 scales inside the MMA + the
