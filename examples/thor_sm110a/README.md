@@ -51,6 +51,19 @@ builder under `EpilogueScheduleAuto` — `Sm90ColBroadcast` (s_a),
 `Sm90RowBroadcast` (s_b, bias), ternary `homogeneous_multiply_add`, and the
 argument tree mirrors the visitor tree as nested braces with the op last.
 
+**Autotune results for the dequant pair** (tile x cluster x raster x
+swizzle, 42 cooled points + confirmations, 2026-07-25):
+- fp8-dequant's heuristic defaults survive: `--raster=2 --swizzle=8` gains
+  3-8% at large fixed M (236-249 vs 227-230) but collapses at M=512
+  (111 vs 197) — heuristic adapts across the M range, so it stays default.
+- swizzle 8 is mandatory for both dequant kernels at streaming shapes
+  (swz 1 halves throughput).
+- **The 128x256 tile is silently WRONG with this EVT** — can_implement
+  passes and results are garbage (per-CTA M=64 breaks the broadcast
+  indexing; the built-in per-run verification catches it). Keep 256-M.
+- mxfp8-dequant's best raster is heuristic: 262 TF/s median at the big
+  shape (~10% over fp8-dequant) but with +-8% run-to-run variance.
+
 **MXFP8 variant** (`thor_mxfp8_dequant_2sm.cu`): the same EVT on the
 block-scaled mxfp8 mainloop (ue8m0 block-32 scales inside the MMA + the
 outer per-token/per-channel scales). Verified through the full MX+dequant

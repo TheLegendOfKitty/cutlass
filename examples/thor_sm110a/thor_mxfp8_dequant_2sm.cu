@@ -53,7 +53,13 @@ using LayoutA = cutlass::layout::RowMajor;
 using LayoutB = cutlass::layout::ColumnMajor;
 using LayoutD = cutlass::layout::RowMajor;
 
-using TileShape    = Shape<_256, _256, _128>;
+#ifndef THOR_TM
+#define THOR_TM 256
+#endif
+#ifndef THOR_TN
+#define THOR_TN 256
+#endif
+using TileShape    = Shape<Int<THOR_TM>, Int<THOR_TN>, _128>;
 using ClusterShape = Shape<int, int, _1>;
 
 // ---- the dequant EVT (identical to thor_fp8_dequant_2sm) ----
@@ -119,13 +125,13 @@ int main(int argc, char** argv) {
   int swizzle = arg_int(argc, argv, "--swizzle", -1);
   int cx = arg_int(argc, argv, "--cx", 2);
   int cy = arg_int(argc, argv, "--cy", 1);
-  int raster = arg_int(argc, argv, "--raster", 1);
+  int raster = arg_int(argc, argv, "--raster", 0);
   int use_bias = arg_int(argc, argv, "--bias", 1);
 
   cudaDeviceProp props;
   CK(cudaGetDeviceProperties(&props, 0));
-  printf("thor_mxfp8_dequant_2sm  %dx%dx%d  mxfp8 -> bf16  D=sa*sb*acc%s  tile 256x256x128 2sm (%d,%d)  sm_%d%d\n",
-         m, n, k, use_bias ? "+bias" : "", cx, cy, props.major, props.minor);
+  printf("thor_mxfp8_dequant_2sm  %dx%dx%d  mxfp8 -> bf16  D=sa*sb*acc%s  tile %dx%dx128 2sm (%d,%d)  sm_%d%d\n",
+         m, n, k, use_bias ? "+bias" : "", THOR_TM, THOR_TN, cx, cy, props.major, props.minor);
   if (k % 32 || n % 8) { printf("need K%%32==0 (MX block) and N%%8==0; M is free\n"); return 1; }
 
   using StrideA = typename Gemm::GemmKernel::StrideA;

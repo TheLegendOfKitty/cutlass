@@ -59,7 +59,13 @@ using LayoutA = cutlass::layout::RowMajor;      // [M,K] K-contiguous (per-token
 using LayoutB = cutlass::layout::ColumnMajor;   // [N,K] as stored per-channel
 using LayoutD = cutlass::layout::RowMajor;      // [M,N] N-contiguous, feeds next layer
 
-using TileShape    = Shape<_256, _256, _128>;
+#ifndef THOR_TM
+#define THOR_TM 256
+#endif
+#ifndef THOR_TN
+#define THOR_TN 256
+#endif
+using TileShape    = Shape<Int<THOR_TM>, Int<THOR_TN>, _128>;
 using ClusterShape = Shape<int, int, _1>;       // dynamic cluster (Thor rule 1)
 
 // ---- the dequant EVT ----
@@ -127,8 +133,8 @@ int main(int argc, char** argv) {
 
   cudaDeviceProp props;
   CK(cudaGetDeviceProperties(&props, 0));
-  printf("thor_fp8_dequant_2sm  %dx%dx%d  e4m3 -> bf16  D=sa*sb*acc%s  tile 256x256x128 2sm (%d,%d)  sm_%d%d\n",
-         m, n, k, use_bias ? "+bias" : "", cx, cy, props.major, props.minor);
+  printf("thor_fp8_dequant_2sm  %dx%dx%d  e4m3 -> bf16  D=sa*sb*acc%s  tile %dx%dx128 2sm (%d,%d)  sm_%d%d\n",
+         m, n, k, use_bias ? "+bias" : "", THOR_TM, THOR_TN, cx, cy, props.major, props.minor);
   if (k % 16 || n % 8) { printf("need K%%16==0 and N%%8==0 (TMA alignment); M is free\n"); return 1; }
 
   using StrideA = typename Gemm::GemmKernel::StrideA;
